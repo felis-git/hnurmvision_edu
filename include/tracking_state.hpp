@@ -32,6 +32,7 @@ struct TrackingState {
 
   // 每个元素表示“到 due 时刻时，这个目标应到达哪里”。
   std::deque<PendingTargetPrediction> pending_predictions;
+  std::optional<double> static_pnp_error_m;
   std::optional<double> prediction_error_m;
 };
 }  // namespace training

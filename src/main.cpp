@@ -24,6 +24,12 @@ int main(int argc, char** argv) {
       const auto armors = training::lesson03_detection(input->image);
       const auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, calibration, tracking);
+      if (target) {
+        tracking.static_pnp_error_m =
+            training::lesson04_ground_truth_error(*target, input->imu_q);
+      } else {
+        tracking.static_pnp_error_m.reset();
+      }
       if (devices.config.display) {
         training::lesson04_draw(input->image, armors, target, input->imu_q,
                                 calibration, tracking);
