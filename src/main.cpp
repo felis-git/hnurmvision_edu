@@ -18,12 +18,16 @@ int main(int argc, char** argv) {
   devices.open();
 
   while (!interrupted) {
-    const auto input = devices.read();
+    auto input = devices.read();
     training::Command command{};
     if (input) {
       const auto armors = training::lesson03_detection(input->image);
       const auto target = training::lesson04_tracking(
           armors, input->timestamp, input->imu_q, calibration, tracking);
+      if (devices.config.display) {
+        training::lesson04_draw(input->image, armors, target, input->imu_q,
+                                calibration, tracking);
+      }
       if (target)
         command = training::lesson05_aiming(*target, input->timestamp, input->bullet_speed);
     }
