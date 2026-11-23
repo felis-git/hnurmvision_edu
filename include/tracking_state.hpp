@@ -17,6 +17,7 @@ struct PendingTargetPrediction {
 struct TrackingState {
   bool initialized = false;
   unsigned missed_frames = 0;
+  unsigned continuous_valid_frames = 0;
 
   TimePoint last_timestamp{};
   Eigen::Vector3d position_imu = Eigen::Vector3d::Zero();
@@ -26,9 +27,6 @@ struct TrackingState {
   std::size_t selected_armor_index = 0;
   Eigen::Vector3d pnp_rvec = Eigen::Vector3d::Zero();
   Eigen::Vector3d pnp_tvec = Eigen::Vector3d::Zero();
-  bool has_locked_armor_center = false;
-  cv::Point2f locked_armor_center{};
-  double locked_armor_area = 0.0;
 
   // 每个元素表示“到 due 时刻时，这个目标应到达哪里”。
   std::deque<PendingTargetPrediction> pending_predictions;

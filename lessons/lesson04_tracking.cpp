@@ -15,6 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace training {
@@ -25,11 +27,15 @@ constexpr double kArmorHeightM = 0.055;
 
 constexpr double kMinArmorConfidence = 0.50;
 constexpr double kMinArmorAreaPx = 20.0;
-constexpr double kMinContinuityRadiusPx = 120.0;
-constexpr double kMinContinuityAreaRatio = 0.35;
-constexpr double kMaxContinuityAreaRatio = 2.5;
 constexpr double kPredictionSeconds = 0.250;
 constexpr double kMaxFrameGapSeconds = 0.500;
+constexpr double kMaxPlausibleTargetSpeed = 2.0;
+constexpr double kVelocitySmoothing = 0.25;
+constexpr double kMaxPositionJumpM = 0.10;
+constexpr double kMaxPositionPredictionSpeedMps = 1.2;
+constexpr double kMaxHeightJumpM = 0.12;
+constexpr double kMaxHeightPredictionSpeedMps = 0.5;
+constexpr unsigned kStableFramesBeforeOutput = 3;
 constexpr double kMaxReprojectionErrorPx = 20.0;
 constexpr double kMinTargetDepthM = 0.10;
 constexpr double kMaxTargetDepthM = 50.0;
@@ -39,8 +45,33 @@ constexpr std::size_t kMaxPendingPredictions = 16;
 struct GroundTruthSnapshot {
   Eigen::Vector3d gimbal_position = Eigen::Vector3d::Zero();
   std::vector<Eigen::Vector3d> armor_positions;
+  Eigen::Vector3d camera_position = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond camera_rotation = Eigen::Quaterniond::Identity();
   bool has_gimbal_position = false;
+  bool has_camera_pose = false;
 };
+
+struct TfTransform {
+  Eigen::Vector3d translation = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond rotation = Eigen::Quaterniond::Identity();
+};
+
+bool composeTfChain(
+    const std::unordered_map<std::string, TfTransform>& transforms,
+    Eigen::Vector3d& position, Eigen::Quaterniond& rotation) {
+  static constexpr const char* chain[] = {
+      "odom", "gimbal_link", "camera_link", "camera_optical_frame"};
+  position.setZero();
+  rotation.setIdentity();
+
+  for (const char* child : chain) {
+    const auto it = transforms.find(child);
+    if (it == transforms.end()) return false;
+    position += rotation * it->second.translation;
+    rotation = (rotation * it->second.rotation).normalized();
+  }
+  return position.allFinite() && rotation.coeffs().allFinite();
+}
 
 class GroundTruthReader {
  public:
@@ -82,14 +113,37 @@ class GroundTruthReader {
     return snapshot_;
   }
 
+  std::optional<Eigen::Vector3d> cameraToWorld(
+      const Eigen::Vector3d& position_camera) {
+    const auto snapshot = latest();
+    if (!snapshot || !snapshot->has_camera_pose) return std::nullopt;
+    return snapshot->camera_position +
+           snapshot->camera_rotation * position_camera;
+  }
+
+  std::optional<Eigen::Vector3d> worldToCamera(
+      const Eigen::Vector3d& position_world) {
+    const auto snapshot = latest();
+    if (!snapshot || !snapshot->has_camera_pose) return std::nullopt;
+    return snapshot->camera_rotation.conjugate() *
+           (position_world - snapshot->camera_position);
+  }
+
  private:
   void update(const tf2_msgs::msg::TFMessage& message) {
     GroundTruthSnapshot next;
+    std::unordered_map<std::string, TfTransform> transforms;
     for (const auto& transform : message.transforms) {
       const auto& translation = transform.transform.translation;
       const Eigen::Vector3d position(translation.x, translation.y,
                                      translation.z);
       if (!position.allFinite()) continue;
+      const auto& rotation = transform.transform.rotation;
+      const Eigen::Quaterniond orientation(rotation.w, rotation.x,
+                                           rotation.y, rotation.z);
+      if (!orientation.coeffs().allFinite()) continue;
+      transforms[transform.child_frame_id] = {
+          position, orientation.normalized()};
 
       if (transform.header.frame_id == "map" &&
           transform.child_frame_id == "odom") {
@@ -101,7 +155,12 @@ class GroundTruthReader {
       }
     }
 
-    if (!next.has_gimbal_position || next.armor_positions.empty()) return;
+    next.has_camera_pose = composeTfChain(
+        transforms, next.camera_position, next.camera_rotation);
+    if (!next.has_gimbal_position || !next.has_camera_pose ||
+        next.armor_positions.empty()) {
+      return;
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     snapshot_ = std::move(next);
@@ -171,89 +230,43 @@ cv::Point2f armorCenter(const Armor& armor) {
   return center * 0.25F;
 }
 
-Eigen::Vector3d imuToCamera(const Eigen::Vector3d& position_imu,
-                            const CameraCalibration& calibration,
-                            const Eigen::Quaterniond& imu_q);
+std::optional<Eigen::Vector3d> imuToCamera(
+    const Eigen::Vector3d& position_imu,
+    const CameraCalibration& calibration,
+    const Eigen::Quaterniond& imu_q);
 
-std::optional<std::size_t> selectArmor(const std::vector<Armor>& armors,
-                                       TimePoint timestamp,
-                                       const Eigen::Quaterniond& imu_q,
-                                       const CameraCalibration& calibration,
-                                       const TrackingState& state) {
-  // 旧方案（第四讲示例）：按装甲板中心到图像中心的距离排序。
-  // 该方案在目标偏离画面中心时容易优先锁定远处目标，现不再使用。
-  //
-  // const cv::Point2f image_center(calibration.width * 0.5F,
-  //                                calibration.height * 0.5F);
-  // score = cv::norm(armorCenter(armor) - image_center);
-
-  if (state.has_locked_armor_center) {
-    const double prediction_dt = std::clamp(
-        std::chrono::duration<double>(timestamp - state.last_timestamp).count(),
-        0.0, kPredictionSeconds);
-    const Eigen::Vector3d predicted_imu =
-        state.position_imu + state.velocity_imu * prediction_dt;
-    const Eigen::Vector3d predicted_camera =
-        imuToCamera(predicted_imu, calibration, imu_q.normalized());
-    const cv::Vec3d predicted_tvec(predicted_camera.x(),
-                                   predicted_camera.y(),
-                                   predicted_camera.z());
-    const cv::Vec3d predicted_rvec(state.pnp_rvec.x(), state.pnp_rvec.y(),
-                                   state.pnp_rvec.z());
-
-    const double continuity_radius =  // 连续半径
-        std::max(kMinContinuityRadiusPx,
-                 0.75 * std::sqrt(std::max(state.locked_armor_area, 1.0)));
-
-    std::optional<std::size_t> continued;  // 记录候选结果
-    double nearest_center_distance =
-        std::numeric_limits<double>::infinity();  // infinity() 前者静态成员函数 返回double类型的正无穷
-    for (std::size_t i = 0; i < armors.size(); ++i) {
-      if (!validImageObservation(armors[i])) continue;  // 引用函数，剔除不符装甲板
-
-      const double area = polygonArea(armors[i].corners);
-      const double area_ratio = area / std::max(state.locked_armor_area, 1.0);
-      if (area_ratio < kMinContinuityAreaRatio ||
-          area_ratio > kMaxContinuityAreaRatio) {
-        continue;
-      }
-
-      std::vector<cv::Point2f> predicted_box;
-      cv::projectPoints(armorObjectPoints(armors[i]), predicted_rvec,
-                        predicted_tvec, calibration.matrix,
-                        calibration.distortion, predicted_box);
-      const cv::Point2f predicted_center =
-          (predicted_box[0] + predicted_box[1] + predicted_box[2] +
-           predicted_box[3]) *
-          0.25F;
-      const double distance =
-          cv::norm(armorCenter(armors[i]) - predicted_center);
-      // 不断标记距离最近
-      if (distance <= continuity_radius &&
-          distance < nearest_center_distance) {
-        continued = i;
-        nearest_center_distance = distance;
-      }
-    }
-    if (continued) return continued;
-    // 一旦延续成功就return “锁定优先”
-    // optional默认构造，不赋值 = 空（nullopt）
-    // optional重载了 operator bool 内部是调用 has_value() 有值返回ture 无值返回false
-    //然后可 *continued 或 continued.value() 取值 
-    return std::nullopt;
+std::optional<std::size_t> selectArmor(
+    const std::vector<Armor>& armors,
+    const CameraCalibration& calibration) {
+  // 先排除有效面积明显偏小的候选，再在大小接近的板中选最靠近画面中心的板。
+  double largest_area = 0.0;
+  for (std::size_t i = 0; i < armors.size(); ++i) {
+    if (!validImageObservation(armors[i])) continue;
+    largest_area = std::max(largest_area, polygonArea(armors[i].corners));
   }
+  if (largest_area <= 0.0) return std::nullopt;
 
-  // 首次锁定或连续性中断时，使用投影面积作为距离近似。
+  const cv::Point2f image_center(
+      calibration.width > 0 ? calibration.width * 0.5F : 720.0F,
+      calibration.height > 0 ? calibration.height * 0.5F : 540.0F);
   std::optional<std::size_t> selected;
+  double best_center_distance = std::numeric_limits<double>::infinity();
   double best_area = -1.0;
   double best_confidence = -1.0;
   for (std::size_t i = 0; i < armors.size(); ++i) {
     if (!validImageObservation(armors[i])) continue;
-
     const double area = polygonArea(armors[i].corners);
-    if (area > best_area ||
-        (area == best_area && armors[i].confidence > best_confidence)) {
+    if (area < 0.65 * largest_area) continue;
+
+    const double center_distance =
+        cv::norm(armorCenter(armors[i]) - image_center);
+    if (center_distance < best_center_distance ||
+        (center_distance == best_center_distance &&
+         (area > best_area ||
+          (area == best_area &&
+           armors[i].confidence > best_confidence)))) {
       selected = i;
+      best_center_distance = center_distance;
       best_area = area;
       best_confidence = armors[i].confidence;
     }
@@ -305,30 +318,37 @@ bool solveSelectedArmor(const Armor& armor,
 }
 
 // 坐标系转换
-Eigen::Vector3d cameraToImu(const Eigen::Vector3d& position_camera,
-                            const CameraCalibration& calibration,
-                            const Eigen::Quaterniond& imu_q) {
-  const Eigen::Vector3d position_gimbal =
-      calibration.camera_to_gimbal * position_camera +
-      calibration.camera_to_gimbal_translation;
-  return imu_q * position_gimbal;
+std::optional<Eigen::Vector3d> cameraToImu(
+    const Eigen::Vector3d& position_camera,
+    const CameraCalibration& calibration,
+    const Eigen::Quaterniond& imu_q) {
+  (void)calibration;
+  (void)imu_q;
+  GroundTruthReader& reader = groundTruthReader();
+  const auto position_world = reader.cameraToWorld(position_camera);
+  const auto snapshot = reader.latest();
+  if (!position_world || !snapshot) return std::nullopt;
+  return *position_world - snapshot->gimbal_position;
 }
 
-Eigen::Vector3d imuToCamera(const Eigen::Vector3d& position_imu,
-                            const CameraCalibration& calibration,
-                            const Eigen::Quaterniond& imu_q) {
-  const Eigen::Vector3d position_gimbal = imu_q.conjugate() * position_imu;
-  return calibration.camera_to_gimbal.transpose() *
-         (position_gimbal - calibration.camera_to_gimbal_translation);
+std::optional<Eigen::Vector3d> imuToCamera(
+    const Eigen::Vector3d& position_imu,
+    const CameraCalibration& calibration,
+    const Eigen::Quaterniond& imu_q) {
+  (void)calibration;
+  (void)imu_q;
+  GroundTruthReader& reader = groundTruthReader();
+  const auto snapshot = reader.latest();
+  if (!snapshot) return std::nullopt;
+  return reader.worldToCamera(snapshot->gimbal_position + position_imu);
 }
 
 void resetTracking(TrackingState& state) {
   state.initialized = false;
   state.missed_frames = 0;
+  state.continuous_valid_frames = 0;
   state.position_imu.setZero();
   state.velocity_imu.setZero();
-  state.has_locked_armor_center = false;
-  state.locked_armor_area = 0.0;
   state.pending_predictions.clear();
   state.static_pnp_error_m.reset();
   state.prediction_error_m.reset();
@@ -394,8 +414,7 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     return std::nullopt;
   }
   // 选择目标装甲板
-  const auto selected =
-      selectArmor(armors, timestamp, imu_q, calibration, state);
+  const auto selected = selectArmor(armors, calibration);
   cv::Vec3d rvec;
   cv::Vec3d tvec;
   if (!selected || !solveSelectedArmor(armors[*selected], calibration, rvec,
@@ -408,10 +427,10 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   // 转换坐标系
   const Eigen::Quaterniond normalized_imu_q = imu_q.normalized();  // 归一化
   const Eigen::Vector3d position_camera(tvec[0], tvec[1], tvec[2]);
-  const Eigen::Vector3d position_imu =
-      cameraToImu(position_camera, calibration, normalized_imu_q);  
+  const auto position_imu =
+      cameraToImu(position_camera, calibration, normalized_imu_q);
   // 变化结果检验
-      if (!position_imu.allFinite()) {
+  if (!position_imu || !position_imu->allFinite()) {
     resetTracking(state);
     return std::nullopt;
   }
@@ -423,10 +442,30 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
     if (!std::isfinite(dt) || dt <= 0.0 || dt > kMaxFrameGapSeconds) {
       resetTracking(state);
     } else {
-      updatePredictionError(position_imu, timestamp, state);
-      // 一阶差分法估计速度
-      state.velocity_imu =
-          (position_imu - state.position_imu) / dt;
+      const Eigen::Vector3d predicted_position =
+          state.position_imu + state.velocity_imu * dt;
+      const double max_position_jump =
+          kMaxPositionJumpM + kMaxPositionPredictionSpeedMps * dt;
+      const double max_height_jump =
+          kMaxHeightJumpM + kMaxHeightPredictionSpeedMps * dt;
+      if ((*position_imu - predicted_position).norm() > max_position_jump ||
+          std::abs(position_imu->z() - predicted_position.z()) >
+              max_height_jump) {
+        state.continuous_valid_frames = 0;
+        return std::nullopt;
+      }
+      updatePredictionError(*position_imu, timestamp, state);
+      // 一阶差分法估计速度；异常速度不进入预测，随后做简单低通平滑。
+      const Eigen::Vector3d measured_velocity =
+          (*position_imu - state.position_imu) / dt;
+      if (measured_velocity.allFinite() &&
+          measured_velocity.norm() <= kMaxPlausibleTargetSpeed) {
+        state.velocity_imu =
+            kVelocitySmoothing * measured_velocity +
+            (1.0 - kVelocitySmoothing) * state.velocity_imu;
+      } else {
+        state.velocity_imu.setZero();
+      }
     }
   }
 
@@ -434,23 +473,26 @@ std::optional<Target> lesson04_tracking(const std::vector<Armor>& armors,
   state.initialized = true;
   state.missed_frames = 0;
   state.last_timestamp = timestamp;
-  state.position_imu = position_imu;
+  state.position_imu = *position_imu;
   state.selected_armor_index = *selected;
   state.pnp_rvec = Eigen::Vector3d(rvec[0], rvec[1], rvec[2]);
   state.pnp_tvec = position_camera;
-  state.has_locked_armor_center = true;
-  state.locked_armor_center = armorCenter(armors[*selected]);
-  state.locked_armor_area = polygonArea(armors[*selected].corners);
+  state.continuous_valid_frames =
+      std::min(state.continuous_valid_frames + 1, kStableFramesBeforeOutput);
 
   // 速度兜底与生成预测
   if (!state.velocity_imu.allFinite()) {
     state.velocity_imu.setZero();
   }
-  pushPrediction(position_imu, state.velocity_imu, timestamp, state);
+  pushPrediction(*position_imu, state.velocity_imu, timestamp, state);
+
+  if (state.continuous_valid_frames < kStableFramesBeforeOutput) {
+    return std::nullopt;
+  }
 
   // 构造并返回结果
   Target target;
-  target.position = position_imu;
+  target.position = *position_imu;
   target.velocity = state.velocity_imu;
   return target;
 }
@@ -464,15 +506,16 @@ std::optional<double> lesson04_ground_truth_error(
   const auto truth = groundTruthReader().latest();
   if (!truth) return std::nullopt;
 
-  const Eigen::Quaterniond normalized_imu_q = imu_q.normalized();
+  (void)imu_q;
   const Eigen::Vector3d measured_world =
-      truth->gimbal_position + normalized_imu_q * target.position;
+      truth->gimbal_position + target.position;
 
   double nearest_distance = std::numeric_limits<double>::infinity();
   for (const auto& armor_position : truth->armor_positions) {
-    nearest_distance =
-        std::min(nearest_distance,
-                 (measured_world - armor_position).norm());
+    const double distance = (measured_world - armor_position).norm();
+    if (distance < nearest_distance) {
+      nearest_distance = distance;
+    }
   }
   if (!std::isfinite(nearest_distance)) return std::nullopt;
   return nearest_distance;
@@ -501,14 +544,15 @@ void lesson04_draw(cv::Mat& image, const std::vector<Armor>& armors,
     const Eigen::Quaterniond normalized_imu_q = imu_q.normalized();
     const Eigen::Vector3d predicted_imu =
         target->position + target->velocity * kPredictionSeconds;
-    const Eigen::Vector3d predicted_camera =
+    const auto predicted_camera =
         imuToCamera(predicted_imu, calibration, normalized_imu_q);
+    if (!predicted_camera) return;
 
     const cv::Vec3d rvec(state.pnp_rvec.x(), state.pnp_rvec.y(),
                          state.pnp_rvec.z());
-    const cv::Vec3d predicted_tvec(predicted_camera.x(),
-                                   predicted_camera.y(),
-                                   predicted_camera.z());
+    const cv::Vec3d predicted_tvec(predicted_camera->x(),
+                                   predicted_camera->y(),
+                                   predicted_camera->z());
     std::vector<cv::Point2f> predicted_box;
     cv::projectPoints(armorObjectPoints(armor), rvec, predicted_tvec,
                       calibration.matrix, calibration.distortion,

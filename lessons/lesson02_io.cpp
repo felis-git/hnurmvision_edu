@@ -12,6 +12,9 @@ constexpr double kDeg2Rad = 0.017453292519943295;
 constexpr double kRad2Deg = 57.29577951308232;
 // 云台俯仰机械限位（仿真器 gimbal_pitch_limit = 0.785 rad，约 45°）。
 constexpr double kPitchLimitRad = 0.7853981633974483;
+// 只有云台实际角与命令角足够接近时才发送 FIRE。
+constexpr double kFireYawToleranceRad = 0.7 * kDeg2Rad;
+constexpr double kFirePitchToleranceRad = 0.5 * kDeg2Rad;
 // 反馈超过该时长视为“输入过期”，写指令时按停止处理。
 constexpr auto kStaleTimeout = std::chrono::milliseconds(500);
 
@@ -22,6 +25,10 @@ Eigen::Quaterniond imuFromYpr(double yaw_deg, double pitch_deg, double roll_deg)
   return Eigen::AngleAxisd(yaw_deg * kDeg2Rad, Eigen::Vector3d::UnitY()) *
          Eigen::AngleAxisd(-pitch_deg * kDeg2Rad, Eigen::Vector3d::UnitX()) *
          Eigen::AngleAxisd(roll_deg * kDeg2Rad, Eigen::Vector3d::UnitZ());
+}
+
+double shortestAngleDistance(double a, double b) {
+  return std::abs(std::remainder(a - b, 2.0 * kPi));
 }
 }  // namespace
 
@@ -128,32 +135,45 @@ void IoContext::write(const Command& command) {
   // 安全门控：任何一项不满足都发送停止。
   bool feedback_ok = false;
   bool auto_aim = false;
+  double feedback_yaw = 0.0;
+  double feedback_pitch = 0.0;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     feedback_ok = latest_recv_ != nullptr;
-    if (feedback_ok) auto_aim = (latest_recv_->work_mode.data == 0);  // 0 = AUTO_AIM
+    if (feedback_ok) {
+      auto_aim = (latest_recv_->work_mode.data == 0);  // 0 = AUTO_AIM
+      feedback_yaw = latest_recv_->yaw * kDeg2Rad;
+      feedback_pitch = latest_recv_->pitch * kDeg2Rad;
+    }
   }
   const bool stale = (Clock::now() - last_feedback_ > kStaleTimeout);
-  const bool finite = std::isfinite(command.yaw) && std::isfinite(command.pitch);
+  const bool finite =
+      std::isfinite(command.yaw) && std::isfinite(command.pitch) &&
+      std::isfinite(command.target_distance);
   const bool pitch_ok = std::abs(command.pitch) <= kPitchLimitRad;
+  const bool distance_ok = command.target_distance > 0.0;
 
-  if (!command.control || !feedback_ok || !auto_aim || stale || !finite || !pitch_ok) {
+  if (!command.control || !feedback_ok || !auto_aim || stale || !finite ||
+      !pitch_ok || !distance_ok) {
     publish_stop();
     return;
   }
 
+  const bool aim_ready =
+      shortestAngleDistance(feedback_yaw, command.yaw) <=
+          kFireYawToleranceRad &&
+      std::abs(feedback_pitch - command.pitch) <=
+          kFirePitchToleranceRad;
+
   hnurm_interfaces::msg::VisionSendData msg;
   msg.header.stamp = node_->get_clock()->now();
   msg.header.frame_id = "gimbal_link";
-  // 绝对角 rad -> 消息 deg；消息 pitch 方向与 Command 相反。
+  // 绝对角 rad -> 消息 deg。仿真器订阅端会自行转换 Bevy 的俯仰方向。
   msg.yaw = static_cast<float>(command.yaw * kRad2Deg);
-  msg.pitch = static_cast<float>(-command.pitch * kRad2Deg);
-  // 讲义：当前未提供测距，按协议填 -1。注意仿真器把 -1 视为“输入无效、不控制”，
-  // 因此第 5 讲真正要控制云台时需在此填一个 != -1 的真实距离（届时让 Command 携带距离，
-  // 或用 lesson04 输出的 position 模长）。
-  msg.target_distance = -1.0f;
+  msg.pitch = static_cast<float>(command.pitch * kRad2Deg);
+  msg.target_distance = static_cast<float>(command.target_distance);
   msg.target_state.data = 1;  // CONVERGING：控制但不发射
-  if (command.shoot && config.allow_fire) {
+  if (command.shoot && config.allow_fire && aim_ready) {
     msg.target_state.data = 2;  // FIRE：控制并发射
   }
   send_pub_->publish(msg);

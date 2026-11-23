@@ -46,5 +46,6 @@ struct Command {
   bool shoot = false;
   double yaw = 0;
   double pitch = 0;
+  double target_distance = 0;  // m，水平距离
 };
 }  // namespace training
