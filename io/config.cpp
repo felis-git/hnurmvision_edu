@@ -28,6 +28,7 @@ Config load_config(const std::string& path) {
   read_array(y, "distort_coeffs", c.distort_coeffs);
   read_array(y, "R_camera2gimbal", c.camera_to_gimbal);
   read_array(y, "t_camera2gimbal", c.camera_to_gimbal_translation);
+  read_array(y, "t_muzzle2gimbal", c.muzzle_to_gimbal);
   if (c.camera_matrix[0] <= 0 || c.camera_matrix[4] <= 0 ||
       std::abs(c.camera_matrix[8] - 1.0) > 1e-9)
     throw std::runtime_error("无效的仿真 IO 配置");
@@ -44,6 +45,8 @@ CameraCalibration load_calibration(const Config& config) {
       config.camera_to_gimbal.data());
   calibration.camera_to_gimbal_translation = Eigen::Map<const Eigen::Vector3d>(
       config.camera_to_gimbal_translation.data());
+  calibration.muzzle_to_gimbal = Eigen::Map<const Eigen::Vector3d>(
+      config.muzzle_to_gimbal.data());
   calibration.width = 1440;
   calibration.height = 1080;
   return calibration;

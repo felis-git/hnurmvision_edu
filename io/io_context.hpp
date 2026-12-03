@@ -8,10 +8,19 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp> //标准图像传输格式
 
+#include <deque>
 #include <mutex> //互斥锁
 #include <optional> //可选类型
 
 namespace training::io {
+enum class ReadStatus {
+  kNoInput,
+  kReady,
+  kDuplicateFrame,
+  kTimestampMismatch,
+  kInvalidEncoding,
+};
+
 // 第 2 讲：仿真 IO。对外只暴露四个方法；对内负责 ROS2 通信、时间对齐与安全门控。
 struct IoContext {
   Config config;
@@ -20,6 +29,7 @@ struct IoContext {
 
   void open();
   std::optional<SensorData> read();
+  ReadStatus last_read_status() const { return last_read_status_; }
   void write(const Command& command);
   void close();
 
@@ -39,15 +49,18 @@ struct IoContext {
   std::mutex mutex_;
   sensor_msgs::msg::Image::SharedPtr latest_image_;
   hnurm_interfaces::msg::VisionRecvData::SharedPtr latest_recv_;
+  struct TimestampedRecv {
+    builtin_interfaces::msg::Time stamp;
+    hnurm_interfaces::msg::VisionRecvData::SharedPtr message;
+  };
+  std::deque<TimestampedRecv> recv_history_;
 
   // 已交给算法的最新图像时刻，用于“同一图像只交一次”的去重。
   builtin_interfaces::msg::Time last_delivered_stamp_{};
   bool delivered_any_ = false;
+  ReadStatus last_read_status_ = ReadStatus::kNoInput;
   // 最近一次反馈到达时刻，用于“输入过期”判断；默认纪元，未收到反馈前视为过期。
   Clock::time_point last_feedback_{};
 
-  // 演示/验收辅助。
-  Clock::time_point last_status_print_{};
-  unsigned read_count_ = 0;
 };
 }  // namespace training::io

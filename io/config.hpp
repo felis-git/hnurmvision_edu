@@ -13,6 +13,8 @@ struct Config {
       0, 0.4226182617, 0.9063077870, -1, 0, 0,
       0, -0.9063077870, 0.4226182617};
   std::array<double, 3> camera_to_gimbal_translation{0, 0, 0};
+  std::array<double, 3> muzzle_to_gimbal{
+      0.010704, 0.001831, 0.110288};
 };
 Config load_config(const std::string& path);
 CameraCalibration load_calibration(const Config& config);

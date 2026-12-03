@@ -61,21 +61,16 @@ pub fn move_targets(
     time: Res<Time<Fixed>>, config: Res<SimulationConfig>,
     board: Option<Res<Board>>,
     mut targets: Query<(&TrainingTarget, &mut Position, &mut Rotation, &mut LinearVelocity, &mut AngularVelocity, &mut Visibility)>,
-    mut last_log: Local<f64>,
 ) {
     if !config.training.enabled { return; }
     let t = time.elapsed_secs_f64();
     let c = &config.training;
     let selected = board.as_deref().map_or(0, |b| b.0.selected);
-    let emit = t - *last_log >= 1.0;
     for (target, mut pos, mut rot, mut vel, mut omega, mut visibility) in &mut targets {
         let solo = c.solo_target && target.kind != selected;
         let (p, rotation) = target.pose_at(c, selected, t);
-        let angle = rotation.to_euler(EulerRot::YXZ).0;
         // Kinematic targets prescribe poses; hits cannot knock them into neighbouring lanes.
         pos.0 = p; rot.0 = rotation; vel.0 = Vec3::ZERO; omega.0 = Vec3::ZERO;
         *visibility = if solo { Visibility::Hidden } else { Visibility::Inherited };
-        if emit { info!("TRAINING_TARGET kind={} t={:.3} xyz=({:.3},{:.3},{:.3}) yaw={:.3}", target.kind,t,p.x,p.y,p.z,angle); }
     }
-    if emit { *last_log = t; }
 }

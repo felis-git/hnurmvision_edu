@@ -1,8 +1,10 @@
 use crate::arc_mutex;
+use avian3d::prelude::{AngularVelocity, LinearVelocity};
 use crate::capture::CaptureSource;
 use crate::capture::driver::{CaptureConfig, CapturedFrameKind};
 use crate::components::{
-    Controlled, InfantryChassis, InfantryGimbal, InfantryLaunchOffset, SubscribeAutoAim,
+    Controlled, Infantry, InfantryChassis, InfantryGimbal, InfantryLaunchOffset,
+    SubscribeAutoAim,
 };
 use crate::config::SimulationConfig;
 use crate::robomaster::prelude::{
@@ -11,7 +13,7 @@ use crate::robomaster::prelude::{
 use crate::ros2::capture::{RosCaptureContext, RosCapturePlugin};
 use crate::ros2::livox::{RosLivoxContext, RosLivoxPlugin};
 use crate::ros2::prelude::AverageRateLimiter;
-use crate::ros2::prelude::transform;
+use crate::ros2::prelude::{transform, M_ALIGN_MAT3};
 use crate::ros2::topic::*;
 use crate::systems::{GameplaySystems, projectile_launch};
 use crate::util::entity_query::HierarchyQuery;
@@ -176,7 +178,13 @@ macro_rules! tf_tree {
 
 fn capture_rune(
     camera: Single<&GlobalTransform, With<CaptureSource>>,
-    gimbal: Single<&GlobalTransform, (With<Controlled>, With<InfantryGimbal>)>,
+    mut controlled_actors: ParamSet<(
+        Single<&GlobalTransform, (With<Controlled>, With<InfantryGimbal>)>,
+        Single<
+            (&GlobalTransform, &LinearVelocity, &AngularVelocity),
+            (With<Infantry>, With<Controlled>),
+        >,
+    )>,
     muzzle_offset: Single<
         (&GlobalTransform, &Transform),
         (With<InfantryLaunchOffset>, With<Controlled>),
@@ -199,9 +207,14 @@ fn capture_rune(
 ) {
     let (clock, sim_config) = clock_and_config;
     let cam_transform = camera.into_inner();
-    let gimbal = gimbal.into_inner();
-    let cam_rel = cam_transform.reparented_to(gimbal);
-    let muzzle_rel = muzzle_offset.0.reparented_to(gimbal);
+    let gimbal = *controlled_actors.p0().into_inner();
+    let (_, infantry_linear_velocity, infantry_angular_velocity) =
+        controlled_actors.p1().into_inner();
+    let self_velocity_ros = M_ALIGN_MAT3 * infantry_linear_velocity.0;
+    let self_angular_velocity_ros =
+        M_ALIGN_MAT3 * infantry_angular_velocity.0;
+    let cam_rel = cam_transform.reparented_to(&gimbal);
+    let muzzle_rel = muzzle_offset.0.reparented_to(&gimbal);
 
     // Avoid per-frame `info!` logging (it will cap FPS under ROS2 builds).
     debug!(
@@ -263,9 +276,9 @@ fn capture_rune(
         roll: roll_deg,
         pitch: pitch_deg,
         yaw: yaw_deg,
-        vel_x: 0.0,
-        vel_y: 0.0,
-        vel_yaw: 0.0,
+        vel_x: self_velocity_ros.x,
+        vel_y: self_velocity_ros.y,
+        vel_yaw: self_angular_velocity_ros.z,
         control_id: 0.0,
         game_progress: 0.0,
         stage_remain_time: 0.0,

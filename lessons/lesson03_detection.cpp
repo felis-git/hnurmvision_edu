@@ -1,12 +1,10 @@
 #include "lessons.hpp"
 
-#include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <iostream>
 #include <limits>
 #include <vector>
 
@@ -35,12 +33,14 @@ constexpr int kBrightValHigh = 230; // 避免大面积高亮区域把阈值抬�
 constexpr double kAdaptiveBrightPercentile = 0.80;
 
 // ---- 灯条几何 ----
-constexpr double kMinBarArea = 20.0;       // 灯条最小面积（px²），滤噪
+constexpr double kMinLightBarAreaPx = 5.0; // 单根灯条最小面积（px²），滤噪
+// 第三讲保留较小的真实候选；第四讲对普通捕获仍使用更严格的面积门限。
+constexpr double kMinArmorAreaPx = 12.0;   // 配对后装甲板最小面积（px²）
 constexpr double kMinBarAspect = 2.0;      // 灯条长/宽最小比（细长条状）
 constexpr double kMaxBarTiltDeg = 30.0;    // 灯条相对竖直的最大倾角
-constexpr double kThickBarMinLengthPx = 40.0;       // 粗灯条判定最小长度
-constexpr double kThickBarMinAverageWidthPx = 4.5;  // 平均厚度阈值
-constexpr double kThickBarMinRectangularity = 0.40; // 粗灯条最小填充度
+constexpr double kThickBarMinLengthPx = 25.0;       // 粗灯条判定最小长度
+constexpr double kThickBarMinAverageWidthPx = 3.0;  // 平均厚度阈值
+constexpr double kThickBarMinRectangularity = 0.50; // 粗灯条最小填充度
 
 // ---- 配对成板 ----
 constexpr double kMaxLenRatio = 2.2;       // 左右灯条长度比上限
@@ -63,9 +63,8 @@ constexpr double kLargeArmorMaxBarWidthRatio = 1.6;  // 大板左右灯条宽度
 constexpr double kLargeArmorMaxEndpointYDiff = 0.35; // 大板端点错位 / 平均长度
 constexpr double kInterveningBarMinLengthRatio = 0.5; // 有效中间灯条的最低相对长度
 constexpr double kMaxCornerRefineShiftPx = 2.5;
-
-// 调试开关：置 true 后克隆图像并画出灯条/板框，便于标定阈值；交付前改回 false。
-constexpr bool kDebugDraw = true;
+constexpr double kShapePenaltyStart = 0.30;
+constexpr double kExtremeShapeFactor = 0.65;
 
 // 一条灯条的图像观测。
 struct LightBar {
@@ -85,6 +84,34 @@ struct BarQualityMetrics {
   double edge_fit = 0.0;
   double side_parallel = 0.0;
   double width_balance = 0.0;
+};
+
+struct PatternScore {
+  double score = 0.0;
+  double blue_penalty = 0.0;
+  double blue_fraction = 0.0;
+  double bright_fraction = 0.0;
+  double component_fraction = 0.0;
+  double center_score = 0.0;
+  double contrast = 0.0;
+  double central_mean = 0.0;
+  int central_max = 0;
+  double otsu_threshold = 0.0;
+  int bright_threshold = 0;
+  int bright_pixels = 0;
+  int saturated_bright_pixels = 0;
+  int gray_above_threshold = 0;
+  int center_gray = 0;
+  double saturated_hue_mean_deg = -1.0;
+  int saturated_blue_pixels = 0;
+  int saturated_green_pixels = 0;
+  int saturated_red_pixels = 0;
+  int saturated_magenta_pixels = 0;
+  double saturated_component_fraction = 0.0;
+  double saturated_component_dx = 0.0;
+  double saturated_component_dy = 0.0;
+  bool saturated_component_at_center = false;
+  double size_reliability = 0.0;
 };
 
 bool intersectLines(const cv::Vec4f& first, const cv::Vec4f& second,
@@ -319,6 +346,11 @@ LightBar makeLightBar(const std::vector<cv::Point>& contour,
   return b;
 }
 
+bool isThickBar(const LightBar& bar) {
+  return bar.rect_length >= kThickBarMinLengthPx &&
+         bar.average_width >= kThickBarMinAverageWidthPx;
+}
+
 int adaptiveBrightnessThreshold(const cv::Mat& hsv,
                                 const cv::Mat& blue_mask) {
   cv::Mat value;
@@ -400,6 +432,235 @@ double armorOverlapRatio(const Armor& a, const Armor& b) {
   return intersection_area / smaller_area;
 }
 
+double triangularSizeScore(double value, double expected, double tolerance) {
+  return std::clamp(1.0 - std::abs(value - expected) / tolerance,
+                    0.0, 1.0);
+}
+
+// 将候选装甲板透视归一化后检查中央是否存在灰白目标图案。
+// 返回值范围约为 [-1, 1]：正数支持真实装甲板，负数支持纯灯板或错误跨板配对。
+PatternScore armorInteriorPatternScore(const cv::Mat& image,
+                                       const Armor& armor) {
+  constexpr float kCanonicalWidth = 100.0F;
+  constexpr float kCanonicalHeight = 50.0F;
+  const std::array<cv::Point2f, 4> destination = {
+      cv::Point2f(0.0F, 0.0F),
+      cv::Point2f(kCanonicalWidth - 1.0F, 0.0F),
+      cv::Point2f(kCanonicalWidth - 1.0F, kCanonicalHeight - 1.0F),
+      cv::Point2f(0.0F, kCanonicalHeight - 1.0F)};
+  const cv::Mat transform =
+      cv::getPerspectiveTransform(armor.corners.data(), destination.data());
+
+  cv::Mat rectified;
+  cv::warpPerspective(
+      image, rectified, transform,
+      cv::Size(static_cast<int>(kCanonicalWidth),
+               static_cast<int>(kCanonicalHeight)),
+      cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+  if (rectified.empty()) return {};
+
+  cv::Mat gray;
+  cv::Mat hsv;
+  cv::cvtColor(rectified, gray, cv::COLOR_BGR2GRAY);
+  cv::cvtColor(rectified, hsv, cv::COLOR_BGR2HSV);
+
+  const cv::Rect central_roi(18, 8, 64, 34);
+  const cv::Mat central_gray = gray(central_roi);
+  const cv::Mat central_hsv = hsv(central_roi);
+
+  const double projected_width =
+      0.5 * (cv::norm(armor.corners[1] - armor.corners[0]) +
+             cv::norm(armor.corners[2] - armor.corners[3]));
+  const double projected_height =
+      0.5 * (cv::norm(armor.corners[3] - armor.corners[0]) +
+             cv::norm(armor.corners[2] - armor.corners[1]));
+  const double size_reliability =
+      std::clamp(std::min(projected_width / 30.0,
+                          projected_height / 12.0),
+                 0.0, 1.0);
+
+  cv::Mat otsu;
+  const double otsu_threshold =
+      cv::threshold(central_gray, otsu, 0.0, 255.0,
+                    cv::THRESH_BINARY | cv::THRESH_OTSU);
+  const int bright_threshold =
+      std::max(45, static_cast<int>(otsu_threshold));
+
+  cv::Mat pattern_mask =
+      cv::Mat::zeros(central_gray.size(), CV_8UC1);
+  int blue_pixels = 0;
+  int bright_pixels = 0;
+  int saturated_bright_pixels = 0;
+  int gray_above_threshold = 0;
+  double saturated_hue_sin = 0.0;
+  double saturated_hue_cos = 0.0;
+  int saturated_blue_pixels = 0;
+  int saturated_green_pixels = 0;
+  int saturated_red_pixels = 0;
+  int saturated_magenta_pixels = 0;
+  cv::Mat saturated_mask =
+      cv::Mat::zeros(central_gray.size(), CV_8UC1);
+  for (int row = 0; row < central_gray.rows; ++row) {
+    const auto* gray_values = central_gray.ptr<unsigned char>(row);
+    const auto* hsv_values = central_hsv.ptr<cv::Vec3b>(row);
+    auto* mask_values = pattern_mask.ptr<unsigned char>(row);
+    for (int col = 0; col < central_gray.cols; ++col) {
+      const auto& pixel = hsv_values[col];
+      const bool blue =
+          pixel[0] >= kBlueHueLow && pixel[0] <= kBlueHueHigh &&
+          pixel[1] >= 45 && pixel[2] >= 50;
+      if (blue) ++blue_pixels;
+      if (gray_values[col] >= bright_threshold) {
+        ++gray_above_threshold;
+        if (pixel[1] < 75) {
+          mask_values[col] = 255;
+          ++bright_pixels;
+        } else {
+          ++saturated_bright_pixels;
+          saturated_mask.at<unsigned char>(row, col) = 255;
+          const double hue_rad =
+              static_cast<double>(pixel[0]) * 2.0 * kPi / 180.0;
+          saturated_hue_sin += std::sin(hue_rad);
+          saturated_hue_cos += std::cos(hue_rad);
+          if (pixel[0] >= 80 && pixel[0] <= 150) {
+            ++saturated_blue_pixels;
+          } else if (pixel[0] >= 35 && pixel[0] < 80) {
+            ++saturated_green_pixels;
+          } else if (pixel[0] <= 10 || pixel[0] >= 160) {
+            ++saturated_red_pixels;
+          } else {
+            ++saturated_magenta_pixels;
+          }
+        }
+      }
+    }
+  }
+
+  const double central_area =
+      static_cast<double>(central_gray.rows * central_gray.cols);
+  const double blue_ratio = blue_pixels / central_area;
+  PatternScore result;
+  result.size_reliability = size_reliability;
+  if (blue_ratio > 0.08) {
+    result.blue_penalty =
+        std::clamp(0.25 + 0.75 * blue_ratio, 0.25, 0.65);
+  }
+  result.blue_fraction = blue_ratio;
+
+  cv::Mat labels;
+  cv::Mat stats;
+  cv::Mat centroids;
+  const int component_count = cv::connectedComponentsWithStats(
+      pattern_mask, labels, stats, centroids, 8, CV_32S);
+  double largest_pattern_area = 0.0;
+  cv::Point2d largest_pattern_center(
+      central_gray.cols * 0.5, central_gray.rows * 0.5);
+  for (int i = 1; i < component_count; ++i) {
+    const double area =
+        static_cast<double>(stats.at<int>(i, cv::CC_STAT_AREA));
+    if (area > largest_pattern_area) {
+      largest_pattern_area = area;
+      largest_pattern_center =
+          cv::Point2d(centroids.at<double>(i, 0),
+                      centroids.at<double>(i, 1));
+    }
+  }
+
+  const double bright_fraction = bright_pixels / central_area;
+  const double component_fraction = largest_pattern_area / central_area;
+  const double gray_mean = cv::mean(central_gray)[0] / 255.0;
+  double central_min_value = 0.0;
+  double central_max_value = 0.0;
+  cv::minMaxLoc(central_gray, &central_min_value, &central_max_value);
+  const int center_gray = central_gray.at<unsigned char>(
+      central_gray.rows / 2, central_gray.cols / 2);
+  double saturated_component_area = 0.0;
+  cv::Point2d saturated_component_center(
+      central_gray.cols * 0.5, central_gray.rows * 0.5);
+  if (saturated_bright_pixels > 0) {
+    cv::Mat labels;
+    cv::Mat stats;
+    cv::Mat centroids;
+    const int component_count = cv::connectedComponentsWithStats(
+        saturated_mask, labels, stats, centroids, 8, CV_32S);
+    for (int i = 1; i < component_count; ++i) {
+      const double area =
+          static_cast<double>(stats.at<int>(i, cv::CC_STAT_AREA));
+      if (area > saturated_component_area) {
+        saturated_component_area = area;
+        saturated_component_center =
+            cv::Point2d(centroids.at<double>(i, 0),
+                        centroids.at<double>(i, 1));
+      }
+    }
+  }
+  const double bright_mean =
+      bright_pixels > 0
+          ? cv::mean(central_gray, pattern_mask)[0] / 255.0
+          : gray_mean;
+  const double contrast = std::max(0.0, bright_mean - gray_mean);
+  const double center_distance =
+      std::hypot(largest_pattern_center.x - central_gray.cols * 0.5,
+                 largest_pattern_center.y - central_gray.rows * 0.5);
+  const double center_score =
+      largest_pattern_area > 0.0
+          ? std::clamp(1.0 - center_distance /
+                                   (0.80 * std::min(central_gray.cols,
+                                                    central_gray.rows)),
+                       0.0, 1.0)
+          : 0.0;
+
+  const double fraction_score =
+      std::clamp((bright_fraction - 0.010) / 0.100, 0.0, 1.0);
+  const double component_score =
+      std::clamp((component_fraction - 0.005) / 0.080, 0.0, 1.0);
+  const double contrast_score =
+      std::clamp(contrast / 0.180, 0.0, 1.0);
+  const double pattern_strength =
+      0.40 * fraction_score + 0.35 * component_score +
+      0.10 * center_score + 0.15 * contrast_score;
+  result.score = std::clamp(
+      (1.7 * pattern_strength - 0.40) *
+          (0.35 + 0.65 * size_reliability),
+      -1.0, 1.0);
+  result.bright_fraction = bright_fraction;
+  result.component_fraction = component_fraction;
+  result.center_score = center_score;
+  result.contrast = contrast;
+  result.central_mean = gray_mean;
+  result.central_max = cvRound(central_max_value);
+  result.otsu_threshold = otsu_threshold;
+  result.bright_threshold = bright_threshold;
+  result.bright_pixels = bright_pixels;
+  result.saturated_bright_pixels = saturated_bright_pixels;
+  result.gray_above_threshold = gray_above_threshold;
+  result.center_gray = center_gray;
+  if (saturated_bright_pixels > 0) {
+    result.saturated_hue_mean_deg =
+        std::atan2(saturated_hue_sin, saturated_hue_cos) *
+        180.0 / (2.0 * kPi);
+    if (result.saturated_hue_mean_deg < 0.0) {
+      result.saturated_hue_mean_deg += 180.0;
+    }
+  }
+  result.saturated_blue_pixels = saturated_blue_pixels;
+  result.saturated_green_pixels = saturated_green_pixels;
+  result.saturated_red_pixels = saturated_red_pixels;
+  result.saturated_magenta_pixels = saturated_magenta_pixels;
+  result.saturated_component_fraction =
+      saturated_component_area / central_area;
+  result.saturated_component_dx =
+      (saturated_component_center.x - central_gray.cols * 0.5) /
+      std::max(central_gray.cols * 0.5, 1.0);
+  result.saturated_component_dy =
+      (saturated_component_center.y - central_gray.rows * 0.5) /
+      std::max(central_gray.rows * 0.5, 1.0);
+  result.saturated_component_at_center =
+      std::abs(result.saturated_component_dx) <= 0.25 &&
+      std::abs(result.saturated_component_dy) <= 0.25;
+  return result;
+}
+
 // 一块装甲板只应使用左右相邻的两根灯条。若配对区间内还有足够长的第三根
 // 灯条，说明当前配对跳过了中间灯条，拒绝该组合。
 bool hasInterveningBar(const std::vector<LightBar>& bars, int first_index,
@@ -437,7 +698,8 @@ bool hasInterveningBar(const std::vector<LightBar>& bars, int first_index,
 }
 
 // 尝试把两条灯条配成一块板。成功返回 Armor，否则返回 std::nullopt。
-std::optional<Armor> tryPair(const LightBar& a, const LightBar& b) {
+std::optional<Armor> tryPair(const LightBar& a, const LightBar& b,
+                             bool relaxed) {
   // 保证 left 在左（x 小）、right 在右（x 大）。
   const LightBar* left = &a;
   const LightBar* right = &b;
@@ -466,31 +728,42 @@ std::optional<Armor> tryPair(const LightBar& a, const LightBar& b) {
   const double edge_angle_diff =
       edgeAngleDifferenceDeg(top_left, top_right, bottom_left, bottom_right);
 
-  if (lenRatio > kMaxLenRatio) {
-    return std::nullopt;
-  }
-  if (dy > kMaxCenterYDiff * len) {
-    return std::nullopt;
-  }
-  if (dist < kMinPairDist * len || dist > kMaxPairDist * len) {
-    return std::nullopt;
-  }
-  if (min_width < kMinPairDist * len || max_width > kMaxPairDist * len) {
-    return std::nullopt;
-  }
-  if (width_ratio > kMaxArmorWidthRatio) {
-    return std::nullopt;
-  }
-  if (endpoint_y_error > kMaxEndpointYDiff * len) {
-    return std::nullopt;
-  }
-  if (edge_angle_diff > kMaxEdgeAngleDiffDeg) {
-    return std::nullopt;
-  }
+  const double max_length_ratio = relaxed ? 3.0 : kMaxLenRatio;
+  const double max_center_y_diff = relaxed ? 1.05 : kMaxCenterYDiff;
+  const double min_pair_distance = relaxed ? 0.50 : kMinPairDist;
+  const double max_pair_distance = relaxed ? 5.0 : kMaxPairDist;
+  const double max_width_ratio = relaxed ? 2.2 : kMaxArmorWidthRatio;
+  const double max_endpoint_diff = relaxed ? 0.90 : kMaxEndpointYDiff;
+  const double max_edge_angle_diff =
+      relaxed ? 20.0 : kMaxEdgeAngleDiffDeg;
   const double max_tilt_diff =
       distance_ratio >= kParallelStrictMinDistRatio
-          ? kMaxParallelTiltDiffDeg
-          : kMaxTiltDiffDeg;
+          ? (relaxed ? 18.0 : kMaxParallelTiltDiffDeg)
+          : (relaxed ? 25.0 : kMaxTiltDiffDeg);
+
+  if (lenRatio > max_length_ratio) {
+    return std::nullopt;
+  }
+  if (dy > max_center_y_diff * len) {
+    return std::nullopt;
+  }
+  if (dist < min_pair_distance * len ||
+      dist > max_pair_distance * len) {
+    return std::nullopt;
+  }
+  if (min_width < min_pair_distance * len ||
+      max_width > max_pair_distance * len) {
+    return std::nullopt;
+  }
+  if (width_ratio > max_width_ratio) {
+    return std::nullopt;
+  }
+  if (endpoint_y_error > max_endpoint_diff * len) {
+    return std::nullopt;
+  }
+  if (edge_angle_diff > max_edge_angle_diff) {
+    return std::nullopt;
+  }
   if (dtilt > max_tilt_diff) {
     return std::nullopt;
   }
@@ -501,7 +774,8 @@ std::optional<Armor> tryPair(const LightBar& a, const LightBar& b) {
   if (!isConvexQuadrilateral(armor.corners)) {
     return std::nullopt;
   }
-  if (armorArea(armor) < kMinBarArea) {
+  const double min_armor_area = relaxed ? 8.0 : kMinArmorAreaPx;
+  if (armorArea(armor) < min_armor_area) {
     return std::nullopt;
   }
   const double armor_width = 0.5 * (top_width + bottom_width);
@@ -521,18 +795,17 @@ std::optional<Armor> tryPair(const LightBar& a, const LightBar& b) {
       return std::nullopt;
     }
   }
-  // 编号识别（OCR/模板匹配）留作扩展；认不出按约定填 -1。
-  armor.class_id = -1;
-
   // 综合配对几何与两条灯条自身质量计算置信度。
-  const double confLen = 1.0 - (lenRatio - 1.0) / (kMaxLenRatio - 1.0);
+  const double confLen = std::clamp(
+      1.0 - (lenRatio - 1.0) / (max_length_ratio - 1.0), 0.0, 1.0);
   const double confTilt = 1.0 - 0.5 * (dtilt / max_tilt_diff);
-  const double confEndpoint =
-      1.0 - endpoint_y_error / std::max(kMaxEndpointYDiff * len, 1e-6);
-  const double confWidth =
-      1.0 - (width_ratio - 1.0) / (kMaxArmorWidthRatio - 1.0);
-  const double confParallel =
-      1.0 - edge_angle_diff / kMaxEdgeAngleDiffDeg;
+  const double confEndpoint = std::clamp(
+      1.0 - endpoint_y_error / std::max(max_endpoint_diff * len, 1e-6),
+      0.0, 1.0);
+  const double confWidth = std::clamp(
+      1.0 - (width_ratio - 1.0) / (max_width_ratio - 1.0), 0.0, 1.0);
+  const double confParallel = std::clamp(
+      1.0 - edge_angle_diff / max_edge_angle_diff, 0.0, 1.0);
   const double bar_quality =
       std::sqrt(left->quality * right->quality);
   armor.confidence = std::clamp(
@@ -544,14 +817,21 @@ std::optional<Armor> tryPair(const LightBar& a, const LightBar& b) {
 }
 }  // namespace
 
-std::vector<Armor> lesson03_detection(const cv::Mat& image) {
+std::vector<Armor> detectArmorsInRegion(
+    const cv::Mat& image, const cv::Rect& requested_region, bool relaxed,
+    const DetectionHints* hints,
+    DetectionDiagnostics* diagnostics) {
   if (image.empty()) return {};
+  const cv::Rect image_bounds(0, 0, image.cols, image.rows);
+  const cv::Rect region = requested_region & image_bounds;
+  if (region.width <= 1 || region.height <= 1) return {};
+  cv::Mat view = image(region);
 
   // ---- 1. 蓝色 + 高亮 → 灯条候选掩码 ----
   cv::Mat hsv;  //HSV颜色空间 色相，饱和度，亮度
-  cv::cvtColor(image, hsv, cv::COLOR_BGR2HSV);  
+  cv::cvtColor(view, hsv, cv::COLOR_BGR2HSV);
   cv::Mat gray;
-  cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+  cv::cvtColor(view, gray, cv::COLOR_BGR2GRAY);
   // cv::COLOR_BGR2HSV 转换模式
   // cv::cvtColor() 转换颜色空间函数
 
@@ -583,16 +863,25 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
   bars.reserve(contours.size());  // reserve 为数组预分配内存
   
   for (const auto& c : contours) {
-    if (cv::contourArea(c) < kMinBarArea) continue;  // cv::contourArea 计算轮廓面积 
+    const double min_lightbar_area =
+        relaxed ? 3.0 : kMinLightBarAreaPx;
+    if (cv::contourArea(c) < min_lightbar_area) {
+      continue;
+    }
     LightBar bar = makeLightBar(c, gray);
-    if (bar.length < 1.0) continue;
-    if (bar.length / bar.width < kMinBarAspect) continue;
-    if (std::abs(bar.tilt_deg) > kMaxBarTiltDeg) continue;
-    const bool is_thick_bar =
-        bar.rect_length >= kThickBarMinLengthPx &&
-        bar.average_width >= kThickBarMinAverageWidthPx;
-    if (is_thick_bar &&
-        bar.rectangularity < kThickBarMinRectangularity) {
+    if (bar.length < 1.0) {
+      continue;
+    }
+    if (bar.length / bar.width < (relaxed ? 1.7 : kMinBarAspect)) {
+      continue;
+    }
+    if (std::abs(bar.tilt_deg) >
+        (relaxed ? 38.0 : kMaxBarTiltDeg)) {
+      continue;
+    }
+    if (isThickBar(bar) &&
+        bar.rectangularity <
+            (relaxed ? 0.35 : kThickBarMinRectangularity)) {
       continue;
     }
     bars.push_back(bar);
@@ -603,19 +892,324 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     int i, j;
     double score;
     Armor armor;
+    ArmorDetectionRole role;
+  };
+  struct PairIndex {
+    int i;
+    int j;
+    ArmorDetectionRole role;
   };
   
   std::vector<Pair> pairs;
-  for (int i = 0; i < static_cast<int>(bars.size()); ++i) {  //i++会备份旧值
-    for (int j = i + 1; j < static_cast<int>(bars.size()); ++j) {
-  // bars.size()返回类型为 无符号整数 size_t
-  // static_cast<int>() 将其强制转换为 有符号整数 int（新式“静态类型转换“）
-  // 相比于旧式 (int)bars.size() 更安全
-      auto armor = tryPair(bars[i], bars[j]);
-      if (!armor) continue;
-      if (hasInterveningBar(bars, i, j)) continue;
-      pairs.push_back({i, j, armor->confidence, *armor});
+  std::vector<PairIndex> pair_indices;
+  bool has_current_hypothesis = false;
+  if (!relaxed || !hints || !hints->current_armor.valid) {
+    for (int i = 0; i < static_cast<int>(bars.size()); ++i) {
+      for (int j = i + 1; j < static_cast<int>(bars.size()); ++j) {
+        pair_indices.push_back(
+            {i, j, ArmorDetectionRole::kUnknown});
+      }
     }
+  } else {
+    const auto& roles = hints->current_armor;
+    const cv::Point2f expected_left(
+        roles.left_center.x - static_cast<float>(region.x),
+        roles.left_center.y - static_cast<float>(region.y));
+    const cv::Point2f expected_right(
+        roles.right_center.x - static_cast<float>(region.x),
+        roles.right_center.y - static_cast<float>(region.y));
+    const float expected_spacing =
+        std::max(roles.pair_spacing, 1.0F);
+    const float max_center_shift =
+        std::max(0.80F * expected_spacing, 25.0F);
+
+    const auto matchRole = [&](const cv::Point2f& expected_center,
+                               float expected_length,
+                               int excluded) {
+      int best_index = -1;
+      float best_cost = std::numeric_limits<float>::infinity();
+      const float vertical_limit =
+          std::max(0.90F * expected_length, 12.0F);
+      for (int index = 0; index < static_cast<int>(bars.size()); ++index) {
+        if (index == excluded) continue;
+        const auto& bar = bars[index];
+        const float dx = std::abs(bar.center.x - expected_center.x);
+        const float dy = std::abs(bar.center.y - expected_center.y);
+        if (dx > max_center_shift || dy > vertical_limit) continue;
+        const float length_ratio =
+            std::max(static_cast<float>(bar.length), expected_length) /
+            std::max(std::min(static_cast<float>(bar.length),
+                              expected_length),
+                     1.0F);
+        if (length_ratio > 2.5F) continue;
+        const float cost =
+            dx / max_center_shift + dy / vertical_limit +
+            0.5F * (length_ratio - 1.0F);
+        if (cost < best_cost) {
+          best_cost = cost;
+          best_index = index;
+        }
+      }
+      return best_index;
+    };
+
+    const int left_index = matchRole(
+        expected_left, roles.left_length, -1);
+    const int right_index = matchRole(
+        expected_right, roles.right_length, left_index);
+    if (left_index >= 0 && right_index >= 0) {
+      pair_indices.push_back(
+          {left_index, right_index,
+           ArmorDetectionRole::kCurrentArmor});
+      has_current_hypothesis = true;
+    }
+
+    const float left_reference =
+        left_index >= 0 ? bars[left_index].center.x : expected_left.x;
+    const float right_reference =
+        right_index >= 0 ? bars[right_index].center.x : expected_right.x;
+    std::vector<int> left_outer;
+    std::vector<int> right_outer;
+    for (int index = 0; index < static_cast<int>(bars.size()); ++index) {
+      if (index == left_index || index == right_index) continue;
+      if (bars[index].quality < 0.45F) continue;
+      const float min_outer_length =
+          0.35F * 0.5F *
+          (roles.left_length + roles.right_length);
+      if (bars[index].length < min_outer_length) continue;
+      if (bars[index].center.x <
+          left_reference - 0.10F * expected_spacing) {
+        left_outer.push_back(index);
+      } else if (bars[index].center.x >
+                 right_reference + 0.10F * expected_spacing) {
+        right_outer.push_back(index);
+      }
+    }
+
+    bool next_pair_used_history = false;
+    const auto appendBestOuterPair = [&](const std::vector<int>& outer,
+                                         int side) {
+      if (outer.size() < 2) return false;
+      float best_error = std::numeric_limits<float>::infinity();
+      PairIndex best_pair{-1, -1, ArmorDetectionRole::kNextArmor};
+      int anchor_index = -1;
+      if (hints->next_anchor.valid &&
+          hints->next_anchor.side == side) {
+        const cv::Point2f expected_anchor(
+            hints->next_anchor.center.x -
+                static_cast<float>(region.x),
+            hints->next_anchor.center.y -
+                static_cast<float>(region.y));
+        float anchor_cost = std::numeric_limits<float>::infinity();
+        for (int index : outer) {
+          const cv::Point2f delta =
+              bars[index].center - expected_anchor;
+          const float cost =
+              std::abs(delta.x) + std::abs(delta.y);
+          if (cost < anchor_cost) {
+            anchor_cost = cost;
+            anchor_index = index;
+          }
+        }
+      }
+
+      const auto considerPair = [&](int first, int second) {
+          if (first > second) std::swap(first, second);
+          const float spacing =
+              std::abs(bars[second].center.x -
+                       bars[first].center.x);
+          const float average_length =
+              0.5F * (bars[second].length +
+                      bars[first].length);
+          const float spacing_ratio =
+              spacing / std::max(average_length, 1.0F);
+          if (spacing_ratio < 0.50F || spacing_ratio > 5.0F) {
+            return;
+          }
+          const float error = std::abs(spacing - expected_spacing);
+          if (error < best_error) {
+            best_error = error;
+            best_pair = {first, second,
+                         ArmorDetectionRole::kNextArmor};
+          }
+      };
+
+      if (anchor_index >= 0) {
+        for (int index : outer) {
+          if (index == anchor_index) continue;
+          considerPair(anchor_index, index);
+        }
+      } else {
+        for (std::size_t i = 0; i < outer.size(); ++i) {
+          for (std::size_t j = i + 1; j < outer.size(); ++j) {
+            considerPair(outer[i], outer[j]);
+          }
+        }
+      }
+      if (best_pair.i < 0) return false;
+      pair_indices.push_back(best_pair);
+      if (anchor_index >= 0) next_pair_used_history = true;
+      return true;
+    };
+
+    const bool left_next_pair = appendBestOuterPair(left_outer, -1);
+    const bool right_next_pair = appendBestOuterPair(right_outer, 1);
+    if (diagnostics) {
+      diagnostics->local_next_pair_from_history = next_pair_used_history;
+    }
+    const std::size_t outer_count =
+        left_outer.size() + right_outer.size();
+    if (!left_next_pair && !right_next_pair && outer_count > 0) {
+      const auto& outer_bars =
+          left_outer.empty() ? right_outer : left_outer;
+      if (diagnostics && outer_bars.size() == 1) {
+        const auto& anchor = bars[outer_bars.front()];
+        diagnostics->next_anchor_observed = true;
+        diagnostics->next_anchor_center =
+            anchor.center +
+            cv::Point2f(static_cast<float>(region.x),
+                        static_cast<float>(region.y));
+        diagnostics->next_anchor_length =
+            static_cast<float>(anchor.length);
+        diagnostics->next_anchor_side =
+            left_outer.empty() ? 1 : -1;
+      }
+    }
+  }
+
+  bool current_pair_accepted = false;
+  for (const auto& pair_indices_entry : pair_indices) {
+      if (pair_indices_entry.role == ArmorDetectionRole::kNextArmor &&
+          has_current_hypothesis && !current_pair_accepted) {
+        continue;
+      }
+      const int i = pair_indices_entry.i;
+      const int j = pair_indices_entry.j;
+      auto armor = tryPair(bars[i], bars[j], relaxed);
+      if (!armor) continue;
+      if (hasInterveningBar(bars, i, j)) {
+        continue;
+      }
+      for (auto& corner : armor->corners) {
+        corner.x += static_cast<float>(region.x);
+        corner.y += static_cast<float>(region.y);
+      }
+      PatternScore pattern;
+      if (!relaxed) {
+        pattern = armorInteriorPatternScore(image, *armor);
+      }
+      const double pattern_score = pattern.score;
+      const LightBar* left = &bars[i];
+      const LightBar* right = &bars[j];
+      if (left->center.x > right->center.x) std::swap(left, right);
+      const double average_length =
+          0.5 * (left->length + right->length);
+      const double armor_width =
+          0.5 * (cv::norm(armor->corners[1] - armor->corners[0]) +
+                 cv::norm(armor->corners[2] - armor->corners[3]));
+      const double aspect_ratio =
+          armor_width / std::max(average_length, 1e-6);
+      const double length_ratio =
+          std::max(left->length, right->length) /
+          std::max(std::min(left->length, right->length), 1e-6);
+      const double center_height_ratio =
+          std::abs(left->center.y - right->center.y) /
+          std::max(average_length, 1e-6);
+      const double distance_ratio =
+          (right->center.x - left->center.x) /
+          std::max(average_length, 1e-6);
+      const double aspect_shape_score =
+          std::max(triangularSizeScore(aspect_ratio, 2.45, 0.85),
+                   triangularSizeScore(aspect_ratio, 4.18, 0.90));
+      const double distance_shape_score =
+          std::max(triangularSizeScore(distance_ratio, 2.10, 0.75),
+                   triangularSizeScore(distance_ratio, 3.80, 0.80));
+      armor->geometric_confidence = armor->confidence;
+      armor->shape_score =
+          0.65 * aspect_shape_score + 0.35 * distance_shape_score;
+      if (armor->shape_score < kShapePenaltyStart) {
+        const double shape_factor =
+            kExtremeShapeFactor +
+            (1.0 - kExtremeShapeFactor) *
+                armor->shape_score / kShapePenaltyStart;
+        armor->confidence *= shape_factor;
+      }
+      if (!relaxed) {
+        if (pattern_score >= 0.0) {
+          armor->confidence =
+              std::clamp(armor->confidence + 0.15 * pattern_score,
+                         0.0, 1.0);
+        } else {
+          armor->confidence =
+              std::clamp(armor->confidence + 0.20 * pattern_score,
+                         0.0, 1.0);
+        }
+        armor->confidence =
+            std::clamp(armor->confidence - pattern.blue_penalty, 0.0, 1.0);
+        armor->pattern_score = pattern.score;
+        armor->pattern_bright_fraction = pattern.bright_fraction;
+        armor->pattern_component_fraction =
+            pattern.component_fraction;
+        armor->pattern_center_score = pattern.center_score;
+        armor->pattern_contrast = pattern.contrast;
+        armor->pattern_central_mean = pattern.central_mean;
+        armor->pattern_central_max = pattern.central_max;
+        armor->pattern_otsu_threshold = pattern.otsu_threshold;
+        armor->pattern_bright_threshold = pattern.bright_threshold;
+        armor->pattern_bright_pixels = pattern.bright_pixels;
+        armor->pattern_saturated_bright_pixels =
+            pattern.saturated_bright_pixels;
+        armor->pattern_gray_above_threshold =
+            pattern.gray_above_threshold;
+        armor->pattern_center_gray = pattern.center_gray;
+        armor->pattern_saturated_hue_mean_deg =
+            pattern.saturated_hue_mean_deg;
+        armor->pattern_saturated_blue_pixels =
+            pattern.saturated_blue_pixels;
+        armor->pattern_saturated_green_pixels =
+            pattern.saturated_green_pixels;
+        armor->pattern_saturated_red_pixels =
+            pattern.saturated_red_pixels;
+        armor->pattern_saturated_magenta_pixels =
+            pattern.saturated_magenta_pixels;
+        armor->pattern_saturated_component_fraction =
+            pattern.saturated_component_fraction;
+        armor->pattern_saturated_component_dx =
+            pattern.saturated_component_dx;
+        armor->pattern_saturated_component_dy =
+            pattern.saturated_component_dy;
+        armor->pattern_saturated_component_at_center =
+            pattern.saturated_component_at_center;
+        armor->pattern_size_reliability = pattern.size_reliability;
+        armor->pattern_blue_fraction = pattern.blue_fraction;
+      }
+      armor->source = relaxed ? ArmorDetectionSource::kLocalRelaxed
+                              : ArmorDetectionSource::kGlobalStrict;
+      armor->role = pair_indices_entry.role;
+      if (relaxed) {
+        const double length_penalty =
+            std::clamp((length_ratio - kMaxLenRatio) /
+                           (3.0 - kMaxLenRatio),
+                       0.0, 1.0) *
+            0.08;
+        const double height_penalty =
+            std::clamp((center_height_ratio - kMaxCenterYDiff) /
+                           (1.05 - kMaxCenterYDiff),
+                       0.0, 1.0) *
+            0.08;
+        armor->confidence =
+            std::clamp(armor->confidence - length_penalty -
+                           height_penalty,
+                       0.0, 1.0);
+      }
+      pairs.push_back(
+          {i, j, armor->confidence, *armor,
+           pair_indices_entry.role});
+      if (pair_indices_entry.role ==
+          ArmorDetectionRole::kCurrentArmor) {
+        current_pair_accepted = true;
+        if (diagnostics) ++diagnostics->local_current_pair_accepted;
+      }
   }
   std::sort(pairs.begin(), pairs.end(),
             [](const Pair& a, const Pair& b) { return a.score > b.score; });
@@ -642,30 +1236,67 @@ std::vector<Armor> lesson03_detection(const cv::Mat& image) {
     if (!duplicate) filtered_armors.push_back(armor);
   }
   armors = std::move(filtered_armors);
+  return armors;
+}
 
-  // ---- 5. 调试显示（默认关闭）----
-  if (kDebugDraw) {
-    static int frame = 0;
-    if (++frame % 30 == 0) {  // 每一张图片就是一帧
-      std::cerr << "[lesson03] bars=" << bars.size() << " armors=" << armors.size()
-                << std::endl;
+std::vector<Armor> lesson03_detection(
+    const cv::Mat& image, DetectionDiagnostics* diagnostics,
+    const DetectionHints& hints) {
+  if (diagnostics) *diagnostics = DetectionDiagnostics{};
+  if (image.empty()) return {};
+
+  const cv::Rect full_region(0, 0, image.cols, image.rows);
+  const auto detectGlobal = [&]() {
+    return detectArmorsInRegion(
+        image, full_region, false, nullptr, diagnostics);
+  };
+
+  cv::Rect local_region;
+  if (hints.local_roi) {
+    local_region = *hints.local_roi & full_region;
+  }
+  const double local_area_ratio =
+      static_cast<double>(std::max(local_region.area(), 0)) /
+      std::max(full_region.area(), 1);
+  const bool has_local_region =
+      local_region.width > 1 && local_region.height > 1 &&
+      local_area_ratio <= 0.95;
+
+  std::vector<Armor> local_armors;
+  if (has_local_region) {
+    if (diagnostics) {
+      diagnostics->local_detection_ran = true;
     }
-    cv::Mat vis = image.clone();
-    for (const auto& b : bars) {
-      std::vector<cv::Point> poly = {b.tl, b.tr, b.br, b.bl};
-      cv::polylines(vis, poly, true, cv::Scalar(0, 255, 255), 1);  // 灯条：黄色
-    }
-    for (const auto& a : armors) {
-      std::vector<cv::Point> poly(a.corners.begin(), a.corners.end());
-      cv::polylines(vis, poly, true, cv::Scalar(0, 255, 0), 2);    // 板框：绿色
-      // 绘制多边形轮廓 cv::polylines(画板，路径点（容器，按填入顺序连线），是否闭合，颜色（BGR格式），线条粗细（1或2）)；
-    }
-    cv::imshow("lesson03_debug", vis);  
-    // 弹出窗口，显示图像 cv::imshow(“窗口名字”，显示图像)；
-    cv::waitKey(1);
-    // 带键盘监听功能的短暂延时函数 单位 ms
+    local_armors = detectArmorsInRegion(
+        image, local_region, true, &hints, diagnostics);
+    if (diagnostics) diagnostics->local_armors = local_armors.size();
   }
 
+  const bool fallback_due =
+      has_local_region && local_armors.empty() &&
+      hints.fallback_global_on_local_miss;
+  const bool need_global =
+      !has_local_region || hints.run_global_strict || fallback_due;
+  if (!need_global) {
+    return local_armors;
+  }
+
+  auto global_armors = detectGlobal();
+  auto armors = global_armors;
+  for (const auto& candidate : local_armors) {
+    bool duplicate = false;
+    for (const auto& kept : global_armors) {
+      if (armorOverlapRatio(candidate, kept) > kArmorNmsOverlap) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (!duplicate) armors.push_back(candidate);
+  }
+  std::sort(armors.begin(), armors.end(),
+            [](const Armor& a, const Armor& b) {
+              return a.confidence > b.confidence;
+            });
   return armors;
 }
 }  // namespace training

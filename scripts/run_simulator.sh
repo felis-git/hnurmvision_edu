@@ -10,7 +10,7 @@ if [[ "$WINIT_UNIX_BACKEND" == x11 ]]; then
     # winit 0.30 selects Wayland from these variables, ignoring WINIT_UNIX_BACKEND.
     unset WAYLAND_DISPLAY WAYLAND_SOCKET
 fi
-export RUST_LOG="${RUST_LOG:-warn},daedalus::training=info"
+export RUST_LOG="${RUST_LOG:-warn}"
 export BEVY_ASSET_ROOT="$SIM_ROOT/simulator"
 export LD_LIBRARY_PATH="$SIM_ROOT/simulator/bin/lib:${LD_LIBRARY_PATH:-}"
 cd "$SIM_ROOT/simulator"

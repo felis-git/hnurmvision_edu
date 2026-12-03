@@ -37,7 +37,7 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>, config: Res<Simulatio
         GlobalZIndex(100)))
     .with_children(|p| {
         p.spawn((Text::new("三靶测试 · 装甲板命中"), TextFont { font: FontSource::Handle(font.clone()), font_size: FontSize::Px(22.), ..default() }));
-        p.spawn((Node { flex_direction: FlexDirection::Row, column_gap: px(6), ..default() }))
+        p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(6), ..default() })
             .with_children(|row| {
                 for (id,label) in [(0,"静止 3"),(1,"平移 4"),(2,"旋转 2"),(3,"开始/暂停"),(4,"清零全部"),(5,"导出 JSON")] {
                     row.spawn((Button, Action(id), Node { padding: UiRect::axes(px(8),px(5)), ..default() },
@@ -46,7 +46,7 @@ fn setup(mut commands: Commands, assets: Res<AssetServer>, config: Res<Simulatio
                 }
             });
         p.spawn((Text::new(""), BoardText(3), TextFont { font: FontSource::Handle(font.clone()),font_size: FontSize::Px(16.),..default() }));
-        p.spawn((Node { flex_direction: FlexDirection::Row, column_gap: px(10), ..default() }))
+        p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(10), ..default() })
             .with_children(|row| {
                 for id in 0..3 {
                     row.spawn((Node { flex_grow: 1., flex_basis: percent(0), padding: UiRect::all(px(8)), ..default() },
