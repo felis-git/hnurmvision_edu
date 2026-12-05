@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 
 namespace training {
@@ -87,6 +88,61 @@ std::optional<BallisticSolution> solveBallistic(double speed,
   }
   return BallisticSolution{pitch, flight_time};
 }
+
+struct AimPrediction {
+  Eigen::Vector3d relative_position = Eigen::Vector3d::Zero();
+  bool rotation_facing_ok = true;
+};
+
+AimPrediction predictAimedArmorPosition(
+    const Target& target, const Eigen::Vector3d& self_velocity,
+    const Eigen::Vector3d& muzzle_position_imu, double prediction_time) {
+  if (target.motion_mode == TargetMotionMode::kRotating &&
+      target.has_rotation_center) {
+    const Eigen::Vector3d offset =
+        target.position - target.rotation_center;
+    const double to_muzzle_x =
+        muzzle_position_imu.x() - target.rotation_center.x();
+    const double to_muzzle_y =
+        muzzle_position_imu.y() - target.rotation_center.y();
+    if (std::hypot(to_muzzle_x, to_muzzle_y) > 1e-6) {
+      const double shooter_angle = std::atan2(to_muzzle_y, to_muzzle_x);
+      const double phase =
+          std::atan2(offset.y(), offset.x()) +
+          target.yaw_rate * prediction_time;
+      double best_error = std::numeric_limits<double>::infinity();
+      Eigen::Vector3d best_position = target.position;
+      for (unsigned board = 0; board < 4; ++board) {
+        const double normal_angle = phase + board * 0.5 * kPi;
+        const double error =
+            std::abs(wrapAngleRad(normal_angle - shooter_angle));
+        if (error < best_error) {
+          best_error = error;
+          best_position =
+              target.rotation_center +
+              Eigen::Vector3d(kArmorOrbitRadiusM * std::cos(normal_angle),
+                              kArmorOrbitRadiusM * std::sin(normal_angle),
+                              offset.z());
+        }
+      }
+      return {best_position - muzzle_position_imu,
+              best_error <= 42.5 * kPi / 180.0};
+    }
+  }
+  if (target.motion_mode == TargetMotionMode::kStatic) {
+    return {
+        target.position - self_velocity * prediction_time -
+            muzzle_position_imu,
+        true};
+  }
+  if (target.motion_mode == TargetMotionMode::kTranslating) {
+    return {
+        target.position + target.velocity * prediction_time -
+            muzzle_position_imu,
+        true};
+  }
+  return {target.position - muzzle_position_imu, true};
+}
 }  // namespace
 
 // 第五讲：弹道解算
@@ -123,21 +179,17 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   const double fixed_delay =
       processing_delay + kGimbalResponseSeconds +
       kSimulationFireDelaySeconds;
-  const Eigen::Vector3d target_from_muzzle =
-      target.position - muzzle_position_imu;
-
   double flight_time = 0.0;
-  Eigen::Vector3d predicted_position = target_from_muzzle;
-  // target.velocity 是目标相对己方的当前速度；CTRV 的圆弧必须用目标世界
-  // 速度积分，再单独扣除预测时间内的自车平移。
-  const Eigen::Vector3d target_velocity_world =
-      target.velocity + self_velocity;
+  Eigen::Vector3d predicted_position;
+  bool rotation_facing_ok = true;
   std::optional<BallisticSolution> solution;
 
   for (int iteration = 0; iteration < kMaxIterations; ++iteration) {
-    predicted_position = predictRelativeTargetPosition(
-        target_from_muzzle, target_velocity_world, target.yaw_rate,
-        self_velocity, fixed_delay + flight_time);
+    const AimPrediction prediction = predictAimedArmorPosition(
+        target, self_velocity, muzzle_position_imu,
+        fixed_delay + flight_time);
+    predicted_position = prediction.relative_position;
+    rotation_facing_ok = prediction.rotation_facing_ok;
 
     const double horizontal_distance =
         std::hypot(predicted_position.x(), predicted_position.y());
@@ -148,9 +200,11 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
     if (std::abs(solution->flight_time - flight_time) <
         kConvergenceSeconds) {
       flight_time = solution->flight_time;
-      predicted_position = predictRelativeTargetPosition(
-          target_from_muzzle, target_velocity_world, target.yaw_rate,
-          self_velocity, fixed_delay + flight_time);
+      const AimPrediction final_prediction = predictAimedArmorPosition(
+          target, self_velocity, muzzle_position_imu,
+          fixed_delay + flight_time);
+      predicted_position = final_prediction.relative_position;
+      rotation_facing_ok = final_prediction.rotation_facing_ok;
       break;
     }
     flight_time = solution->flight_time;
@@ -189,9 +243,13 @@ Command lesson05_aiming(const Target& target, TimePoint timestamp,
   const bool rotation_prediction_ready =
       !needs_rotation_lead ||
       (target.uniform_rotation &&
-       target.yaw_rate_confidence >= kMinRotationLeadConfidence);
+       target.yaw_rate_confidence >= kMinRotationLeadConfidence &&
+       target.has_rotation_center &&
+       target.model_age_ms <= 80.0 &&
+       target.predicted_fire_valid);
   const bool prediction_ready =
-      motion_mode_known && rotation_prediction_ready;
+      motion_mode_known && rotation_prediction_ready &&
+      rotation_facing_ok;
   command.shoot = prediction_ready;
   command.motion_mode = target.motion_mode;
   command.yaw = yaw;

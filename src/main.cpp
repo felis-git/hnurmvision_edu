@@ -1,5 +1,6 @@
-#include "lessons.hpp"
 #include "io_context.hpp"
+#include "lessons.hpp"
+
 #include <opencv2/highgui.hpp>
 
 #include <chrono>
@@ -10,17 +11,19 @@ volatile std::sig_atomic_t interrupted = 0;
 constexpr double kDuplicateFireHoldMs = 30.0;
 constexpr double kDuplicateCommandHoldMs = 150.0;
 constexpr double kStaticDuplicateCommandHoldMs = 200.0;
+
 void on_signal(int) { interrupted = 1; }
 
 double elapsedMs(training::TimePoint start, training::TimePoint end) {
   return std::chrono::duration<double, std::milli>(end - start).count();
 }
-}
+}  // namespace
 
 int main(int argc, char** argv) {
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
-  const auto config = training::load_config(argc > 1 ? argv[1] : "configs/simulation.yaml");
+  const auto config =
+      training::load_config(argc > 1 ? argv[1] : "configs/simulation.yaml");
   const auto calibration = training::load_calibration(config);
   training::io::IoContext devices{config};
   training::TrackingState tracking;
@@ -41,15 +44,19 @@ int main(int argc, char** argv) {
           tracking.local_detection_roi.height > 1) {
         detection_hints.local_roi = tracking.local_detection_roi;
       }
-      detection_hints.current_armor = tracking.locked_bar_hints;
-      detection_hints.next_anchor = tracking.next_anchor;
       const bool local_detection_requested =
           detection_hints.local_roi.has_value();
+      const bool mature_rotation_miss =
+          tracking.rotation_stage == training::RotationStage::kMature &&
+          tracking.missed_frames >= 2;
       detection_hints.run_global_strict =
-          !local_detection_requested || detection_cycle % 5 == 0;
+          !local_detection_requested || detection_cycle % 5 == 0 ||
+          mature_rotation_miss;
       detection_hints.fallback_global_on_local_miss =
           local_detection_requested &&
-          local_detection_miss_streak >= 1;
+          (local_detection_miss_streak >= 1 ||
+           (tracking.rotation_stage == training::RotationStage::kMature &&
+            tracking.missed_frames >= 1));
       ++detection_cycle;
       const auto armors = training::lesson03_detection(
           input->image, &detection_diagnostics, detection_hints);

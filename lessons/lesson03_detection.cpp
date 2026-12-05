@@ -1209,6 +1209,11 @@ std::vector<Armor> detectArmorsInRegion(
           ArmorDetectionRole::kCurrentArmor) {
         current_pair_accepted = true;
         if (diagnostics) ++diagnostics->local_current_pair_accepted;
+      } else if (pair_indices_entry.role ==
+                 ArmorDetectionRole::kNextArmor) {
+        if (relaxed && diagnostics) {
+          ++diagnostics->local_next_pair_accepted;
+        }
       }
   }
   std::sort(pairs.begin(), pairs.end(),
@@ -1247,8 +1252,13 @@ std::vector<Armor> lesson03_detection(
 
   const cv::Rect full_region(0, 0, image.cols, image.rows);
   const auto detectGlobal = [&]() {
-    return detectArmorsInRegion(
+    auto armors = detectArmorsInRegion(
         image, full_region, false, nullptr, diagnostics);
+    if (diagnostics) {
+      diagnostics->global_detection_ran = true;
+      diagnostics->global_armors = armors.size();
+    }
+    return armors;
   };
 
   cv::Rect local_region;

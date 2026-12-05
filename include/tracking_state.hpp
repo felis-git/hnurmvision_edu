@@ -5,12 +5,19 @@
 #include <Eigen/Geometry>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <optional>
 
 namespace training {
 struct ArmorPhaseSample {
   TimePoint timestamp{};
   double unwrapped_phase = 0.0;
+};
+
+struct RotationEvidenceSample {
+  TimePoint timestamp{};
+  bool valid_rotation = false;
+  bool stop_evidence = false;
 };
 
 // 仅第四讲使用；由学员设计跨帧状态，其余讲不接收它。
@@ -27,10 +34,43 @@ struct TrackingState {
   double target_yaw_rate = 0.0;
   double yaw_rate_confidence = 0.0;
   bool uniform_rotation_ready = false;
+  bool rotation_lead_valid = false;
+  TimePoint last_rotation_evidence{};
+  unsigned consecutive_phase_outliers = 0;
+  RotationStage rotation_stage = RotationStage::kNone;
+  RotationHealth rotation_health = RotationHealth::kStable;
+  TimePoint rotation_stage_started{};
+  TimePoint last_rotation_anchor{};
+  unsigned rotation_stage_frames = 0;
+  unsigned rotation_stage_valid_frames = 0;
+  unsigned rotation_phase_evaluated_frames = 0;
+  unsigned rotation_phase_paused_frames = 0;
+  unsigned rotation_phase_recovery_valid_frames = 0;
+  unsigned rotation_phase_stat_reset_serial = 0;
+  bool rotation_phase_recovery_active = false;
+  unsigned rotation_stage_center_valid_frames = 0;
+  unsigned rotation_candidate_center_ratio_frames = 0;
+  unsigned rotation_candidate_center_ratio_valid_frames = 0;
+  TimePoint rotation_candidate_center_ratio_started{};
+  unsigned rotation_stage_dynamic_valid_frames = 0;
+  unsigned rotation_direction_switches = 0;
+  int rotation_direction_sign = 0;
+  unsigned rotation_suspicion_frames = 0;
+  unsigned rotation_model_fault_frames = 0;
+  unsigned rotation_consecutive_mismatch_frames = 0;
+  TimePoint rotation_fault_started{};
+  double rotation_center_residual_m =
+      std::numeric_limits<double>::infinity();
+  double rotation_phase_residual_deg = 180.0;
+  std::deque<RotationEvidenceSample> rotation_evidence_samples;
+  std::deque<RotationStageEvent> rotation_stage_events;
+  MotionDecisionDiagnostics motion_diagnostics;
+  PositionStopDiagnostics position_stop;
   TargetMotionMode motion_mode = TargetMotionMode::kUnknown;
   TargetMotionMode candidate_motion_mode = TargetMotionMode::kUnknown;
   unsigned motion_mode_candidate_frames = 0;
   std::deque<ArmorPhaseSample> armor_phase_samples;
+  PhaseEstimateDiagnostics phase_estimate;
   std::optional<double> last_armor_phase;
   double unwrapped_armor_phase = 0.0;
   TimePoint last_rotation_update{};
@@ -51,11 +91,21 @@ struct TrackingState {
   bool pending_switch_large_armor = false;
   bool velocity_reacquire_pending = false;
 
-  // 旋转中心估计：辅助换板连续性判断，不直接作为瞄准点输出。
+  // 固定旋转中心估计：中心参考点在IMU/世界系中保持固定，
+  // 仅允许固定漂移范围内的滤波修正，不进行中心平移预测。
   bool shadow_center_initialized = false;
   bool shadow_center_ever_initialized = false;
   Eigen::Vector3d shadow_center_imu = Eigen::Vector3d::Zero();
-  Eigen::Vector3d shadow_center_velocity_world = Eigen::Vector3d::Zero();
+  double rotation_center_drift_m =
+      std::numeric_limits<double>::infinity();
+  double rotation_center_jitter_m =
+      std::numeric_limits<double>::infinity();
+  double rotation_center_mad_m =
+      std::numeric_limits<double>::infinity();
+  bool rotation_candidate_center_anchor_initialized = false;
+  Eigen::Vector3d rotation_candidate_center_anchor_imu =
+      Eigen::Vector3d::Zero();
+  RotationCenterDiagnostics rotation_center_diagnostics;
   double shadow_normal_sign = -1.0;
   double shadow_center_phase = 0.0;
   TimePoint shadow_phase_last_update{};

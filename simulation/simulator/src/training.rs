@@ -32,6 +32,15 @@ impl TrainingTarget {
     }
 }
 
+fn target_mode_name(kind: usize) -> &'static str {
+    match kind {
+        0 => "static",
+        1 => "translating",
+        2 => "rotating",
+        _ => "unknown",
+    }
+}
+
 pub fn manual_targets(config: Res<SimulationConfig>) -> bool { !config.training.enabled }
 
 pub fn spawn(commands: &mut Commands, assets: &AssetServer, c: &TrainingConfig) {
@@ -60,12 +69,26 @@ pub fn spawn(commands: &mut Commands, assets: &AssetServer, c: &TrainingConfig) 
 pub fn move_targets(
     time: Res<Time<Fixed>>, config: Res<SimulationConfig>,
     board: Option<Res<Board>>,
+    mut last_status: Local<Option<(usize, bool)>>,
     mut targets: Query<(&TrainingTarget, &mut Position, &mut Rotation, &mut LinearVelocity, &mut AngularVelocity, &mut Visibility)>,
 ) {
     if !config.training.enabled { return; }
     let t = time.elapsed_secs_f64();
     let c = &config.training;
     let selected = board.as_deref().map_or(0, |b| b.0.selected);
+    let running = board.as_deref().is_some_and(|b| b.0.running);
+    let status = Some((selected, running));
+    if *last_status != status {
+        if let Some((selected, running)) = status {
+            info!(
+                "TRAINING_TARGET_MODE target={} mode={} running={}",
+                selected,
+                target_mode_name(selected),
+                running
+            );
+        }
+        *last_status = status;
+    }
     for (target, mut pos, mut rot, mut vel, mut omega, mut visibility) in &mut targets {
         let solo = c.solo_target && target.kind != selected;
         let (p, rotation) = target.pose_at(c, selected, t);
